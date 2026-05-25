@@ -1,0 +1,296 @@
+import asyncio
+import random
+import json
+import sys
+import io
+import tkinter as tk
+from tkinter import ttk, scrolledtext, messagebox
+from datetime import datetime
+from typing import Optional, Dict, List
+from playwright.async_api import async_playwright
+import threading
+
+# Fix for Windows
+if sys.platform == "win32":
+    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8')
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+
+class RedditCheckerGUI:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Reddit Account Checker")
+        self.root.geometry("800x600")
+        self.checker = RedditAccountChecker()
+        self.is_running = False
+        
+        self.setup_ui()
+        
+    def setup_ui(self):
+        # Input frame
+        input_frame = ttk.LabelFrame(self.root, text="Email List", padding=10)
+        input_frame.pack(fill="both", expand=True, padx=10, pady=5)
+        
+        self.email_text = scrolledtext.ScrolledText(input_frame, height=8)
+        self.email_text.pack(fill="both", expand=True)
+        
+        # Proxy frame
+        proxy_frame = ttk.LabelFrame(self.root, text="Proxy List (optional)", padding=10)
+        proxy_frame.pack(fill="both", expand=True, padx=10, pady=5)
+        
+        self.proxy_text = scrolledtext.ScrolledText(proxy_frame, height=4)
+        self.proxy_text.pack(fill="both", expand=True)
+        
+        # Options frame
+        options_frame = ttk.Frame(self.root)
+        options_frame.pack(fill="x", padx=10, pady=5)
+        
+        self.headless_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(options_frame, text="Headless Mode (invisible browser)", variable=self.headless_var).pack(side="left", padx=5)
+        
+        self.delay_var = tk.IntVar(value=8)
+        ttk.Label(options_frame, text="Delay (seconds):").pack(side="left", padx=(20, 5))
+        ttk.Spinbox(options_frame, from_=2, to=20, textvariable=self.delay_var, width=5).pack(side="left")
+        
+        # Buttons
+        button_frame = ttk.Frame(self.root)
+        button_frame.pack(fill="x", padx=10, pady=5)
+        
+        self.start_btn = ttk.Button(button_frame, text="Start Checking", command=self.start_checking)
+        self.start_btn.pack(side="left", padx=5)
+        
+        self.stop_btn = ttk.Button(button_frame, text="Stop", command=self.stop_checking, state="disabled")
+        self.stop_btn.pack(side="left", padx=5)
+        
+        ttk.Button(button_frame, text="Clear Results", command=self.clear_results).pack(side="left", padx=5)
+        
+        # Results frame
+        results_frame = ttk.LabelFrame(self.root, text="Results", padding=10)
+        results_frame.pack(fill="both", expand=True, padx=10, pady=5)
+        
+        self.results_text = scrolledtext.ScrolledText(results_frame, height=12)
+        self.results_text.pack(fill="both", expand=True)
+        
+        # Status bar
+        self.status_var = tk.StringVar(value="Ready")
+        status_bar = ttk.Label(self.root, textvariable=self.status_var, relief="sunken")
+        status_bar.pack(fill="x", padx=10, pady=5)
+        
+    def log(self, message):
+        self.results_text.insert(tk.END, message + "\n")
+        self.results_text.see(tk.END)
+        self.root.update_idletasks()
+        
+    def clear_results(self):
+        self.results_text.delete(1.0, tk.END)
+        
+    def start_checking(self):
+        if self.is_running:
+            return
+            
+        emails = self.email_text.get(1.0, tk.END).strip().split('\n')
+        emails = [e.strip() for e in emails if e.strip()]
+        
+        if not emails:
+            messagebox.showwarning("No Emails", "Please enter at least one email")
+            return
+            
+        proxies = self.proxy_text.get(1.0, tk.END).strip().split('\n')
+        proxies = [p.strip() for p in proxies if p.strip() and not p.startswith('#')]
+        
+        self.checker.config["headless"] = self.headless_var.get()
+        self.checker.config["base_delay"] = (self.delay_var.get(), self.delay_var.get() + 4)
+        
+        if proxies:
+            self.checker.set_proxies(proxies)
+            self.log(f"[*] Loaded {len(proxies)} proxies")
+            
+        self.log(f"[*] Starting check for {len(emails)} emails...")
+        self.log("=" * 50)
+        
+        self.is_running = True
+        self.start_btn.config(state="disabled")
+        self.stop_btn.config(state="normal")
+        self.status_var.set("Running...")
+        
+        # Run in separate thread
+        thread = threading.Thread(target=self.run_checker, args=(emails, proxies))
+        thread.daemon = True
+        thread.start()
+        
+    def stop_checking(self):
+        self.is_running = False
+        self.status_var.set("Stopping...")
+        
+    def run_checker(self, emails, proxies):
+        async def async_check():
+            results = []
+            for idx, email in enumerate(emails, 1):
+                if not self.is_running:
+                    self.log("\n[!] Stopped by user")
+                    break
+                    
+                proxy = proxies[idx % len(proxies)] if proxies else None
+                self.log(f"\n[{idx}/{len(emails)}] Checking: {email}")
+                
+                result = await self.checker.check_email(email, proxy)
+                results.append(result)
+                
+                if result['status'] == 'AVAILABLE':
+                    self.log(f"[+] {email} -> AVAILABLE")
+                elif result['status'] == 'REGISTERED':
+                    self.log(f"[-] {email} -> REGISTERED")
+                elif result['status'] == 'CAPTCHA':
+                    self.log(f"[?] {email} -> CAPTCHA")
+                else:
+                    self.log(f"[?] {email} -> {result['status']}")
+                    
+                if idx < len(emails) and self.is_running:
+                    wait_time = random.uniform(self.delay_var.get(), self.delay_var.get() + 7)
+                    self.log(f"[*] Waiting {wait_time:.1f}s...")
+                    await asyncio.sleep(wait_time)
+                    
+            # Save results
+            output_file = f"reddit_results_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+            with open(output_file, 'w', encoding='utf-8') as f:
+                json.dump(results, f, indent=2, ensure_ascii=False)
+                
+            self.log("\n" + "=" * 50)
+            self.log("Final Summary:")
+            self.log(f"[+] AVAILABLE: {sum(1 for r in results if r['status'] == 'AVAILABLE')}")
+            self.log(f"[-] REGISTERED: {sum(1 for r in results if r['status'] == 'REGISTERED')}")
+            self.log(f"[?] CAPTCHA: {sum(1 for r in results if r['status'] == 'CAPTCHA')}")
+            self.log(f"[?] UNKNOWN: {sum(1 for r in results if r['status'] == 'UNKNOWN')}")
+            self.log(f"[!] ERROR: {sum(1 for r in results if r['status'] == 'ERROR')}")
+            self.log(f"\n[*] Results saved to: {output_file}")
+            
+            self.is_running = False
+            self.root.after(0, self.finish_checking)
+            
+        asyncio.run(async_check())
+        
+    def finish_checking(self):
+        self.start_btn.config(state="normal")
+        self.stop_btn.config(state="disabled")
+        self.status_var.set("Finished")
+
+# Same RedditAccountChecker class from previous code (keep it here)
+class RedditAccountChecker:
+    def __init__(self):
+        self.results = []
+        self.proxy_list = []
+        self.user_agents = self._load_user_agents()
+        self.config = {
+            "base_delay": (6, 12),
+            "max_retries": 3,
+            "headless": True,
+            "request_timeout": 30000,
+            "navigation_timeout": 45000,
+            "use_stealth_js": True
+        }
+        self.request_count = 0
+        
+    def _load_user_agents(self) -> List[str]:
+        return [
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/119.0.0.0 Safari/537.36",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        ]
+    
+    def set_proxies(self, proxies: List[str]):
+        self.proxy_list = [p.strip() for p in proxies if p.strip() and not p.startswith('#')]
+        
+    async def _random_delay(self, min_sec: float = 2, max_sec: float = 5):
+        await asyncio.sleep(random.uniform(min_sec, max_sec))
+    
+    async def _create_browser_context(self, playwright, proxy: Optional[str] = None):
+        browser = await playwright.chromium.launch(
+            headless=self.config["headless"],
+            args=[
+                '--no-sandbox',
+                '--disable-setuid-sandbox',
+                '--disable-dev-shm-usage',
+                '--disable-blink-features=AutomationControlled'
+            ]
+        )
+        
+        proxy_config = None
+        if proxy:
+            if '@' in proxy:
+                auth_part, server_part = proxy.split('@')
+                if '://' in auth_part:
+                    protocol = auth_part.split('://')[0]
+                    auth = auth_part.split('://')[1]
+                    username, password = auth.split(':')
+                else:
+                    username, password = auth_part.split(':')
+                    protocol = 'http'
+                server = f"{protocol}://{server_part}"
+                proxy_config = {"server": server, "username": username, "password": password}
+            else:
+                proxy_config = {"server": proxy}
+        
+        context = await browser.new_context(
+            viewport={'width': random.choice([1280, 1366, 1920]), 'height': 900},
+            user_agent=random.choice(self.user_agents),
+            proxy=proxy_config,
+            locale='en-US'
+        )
+        
+        await context.add_init_script("""
+            Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+            window.chrome = { runtime: {} };
+        """)
+        
+        return browser, context
+    
+    async def check_email(self, email: str, proxy: Optional[str] = None) -> Dict:
+        for attempt in range(self.config["max_retries"]):
+            browser = None
+            try:
+                async with async_playwright() as p:
+                    browser, context = await self._create_browser_context(p, proxy)
+                    page = await context.new_page()
+                    
+                    await self._random_delay(3, 6)
+                    await page.goto("https://www.reddit.com/register/", wait_until="domcontentloaded", timeout=45000)
+                    await self._random_delay(2, 4)
+                    
+                    try:
+                        await page.wait_for_selector('input[name="email"]', timeout=10000)
+                    except:
+                        await page.click('a[href*="register"], button:has-text("Sign Up")')
+                        await page.wait_for_selector('input[name="email"]', timeout=10000)
+                    
+                    await page.fill('input[name="email"]', "", timeout=5000)
+                    for char in email:
+                        await page.type('input[name="email"]', char, delay=random.randint(50, 150))
+                    
+                    await self._random_delay(1.5, 2.5)
+                    await page.click('button[type="submit"], button:has-text("Continue")')
+                    await self._random_delay(4, 7)
+                    
+                    content = await page.content()
+                    content_lower = content.lower()
+                    
+                    if any(x in content_lower for x in ["already in use", "already registered", "email already exists"]):
+                        return {"email": email, "status": "REGISTERED", "attempt": attempt}
+                    elif any(x in content_lower for x in ["create username", "choose a username", "next"]):
+                        return {"email": email, "status": "AVAILABLE", "attempt": attempt}
+                    elif "captcha" in content_lower:
+                        return {"email": email, "status": "CAPTCHA", "attempt": attempt}
+                    else:
+                        return {"email": email, "status": "UNKNOWN", "attempt": attempt}
+                        
+            except Exception as e:
+                if attempt == self.config["max_retries"] - 1:
+                    return {"email": email, "status": "ERROR", "error": str(e)}
+                await self._random_delay(5, 10)
+            finally:
+                if browser:
+                    await browser.close()
+        return {"email": email, "status": "ERROR"}
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = RedditCheckerGUI(root)
+    root.mainloop()
